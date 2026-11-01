@@ -99,6 +99,7 @@ struct QuicConn {
     JSValue        self;
     JSValue        callbacks[QC_CB_COUNT];
     int            connected_fired; /* onconnected once */
+    char          *close_reason;    /* quicly keeps this pointer for CONNECTION_CLOSE */
 };
 
 typedef struct QuicStreamData {

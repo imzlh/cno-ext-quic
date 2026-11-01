@@ -101,6 +101,8 @@ static void qconn_dispose(JSRuntime *rt, QuicConn *c) {
         quicly_free(c->qconn);
         c->qconn = NULL;
     }
+    free(c->close_reason);
+    c->close_reason = NULL;
     JSValue self = c->self;
     c->self = JS_UNDEFINED;
     if (!JS_IsUndefined(self) && !JS_IsNull(self)) JS_SetOpaque(self, NULL);
@@ -331,11 +333,13 @@ static void stream_on_receive(quicly_stream_t *stream, size_t off,
         JS_NewUint8ArrayCopy(ctx, input.base, input.len),
         JS_NewBool(ctx, fin),
     };
+    /* The data is copied; consume it before running JS.  The callback may
+     * call conn.close(), which destroys this stream. */
+    quicly_streambuf_ingress_shift(stream, input.len);
     QC_CALL(ctx, c->callbacks, QC_CB_DATA, 3, argv);
     JS_FreeValue(ctx, argv[0]);
     JS_FreeValue(ctx, argv[1]);
     JS_FreeValue(ctx, argv[2]);
-    quicly_streambuf_ingress_shift(stream, input.len);
 }
 
 static void stream_on_receive_reset(quicly_stream_t *stream, quicly_error_t err) {
@@ -693,6 +697,8 @@ static void qc_conn_finalizer(JSRuntime *rt, JSValue val) {
         quicly_free(c->qconn);
         c->qconn = NULL;
     }
+    free(c->close_reason);
+    c->close_reason = NULL;
     for (int i = 0; i < QC_CB_COUNT; i++) {
         JS_FreeValueRT(rt, c->callbacks[i]);
         c->callbacks[i] = JS_NULL;
@@ -956,25 +962,46 @@ static JSValue js_conn_close(JSContext *ctx, JSValue this_val,
     JSValue result = JS_UNDEFINED;
     uint64_t    code = 0;
     const char *reason = "";
+    char *reason_copy = NULL;
     if (argc >= 1 && JS_ToIndex(ctx, &code, argv[0]) < 0) {
         result = JS_EXCEPTION;
         goto done;
     }
     if (argc >= 2) {
-        reason = JS_ToCString(ctx, argv[1]);
-        if (!reason) {
+        size_t reason_len;
+        const char *cstr = JS_ToCStringLen(ctx, &reason_len, argv[1]);
+        if (!cstr) {
             result = JS_EXCEPTION;
             goto done;
         }
+        /* quicly keeps the pointer for CONNECTION_CLOSE retransmits, so it
+         * must outlive this call: own a copy until the connection is freed. */
+        reason_copy = malloc(reason_len + 1);
+        if (reason_copy) {
+            memcpy(reason_copy, cstr, reason_len);
+            reason_copy[reason_len] = '\0';
+        }
+        JS_FreeCString(ctx, cstr);
+        if (!reason_copy) {
+            result = JS_ThrowOutOfMemory(ctx);
+            goto done;
+        }
+        reason = reason_copy;
     }
     if (!s->closing) {
         quicly_error_t rc = quicly_close(
             qconn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(code), reason);
-        if (rc != 0)
+        if (rc != 0) {
             result = JS_ThrowInternalError(ctx, "close: %" PRId64, rc);
+        } else if (reason_copy && !c->close_reason) {
+            /* A repeated close() is ignored by quicly, which still points at
+             * the first reason; never replace (and free) that one. */
+            c->close_reason = reason_copy;
+            reason_copy = NULL;
+        }
     }
-    if (argc >= 2) JS_FreeCString(ctx, reason);
 done:
+    free(reason_copy);
     qconn_operation_leave(ctx, c, s, !JS_IsException(result));
     return result;
 }
@@ -1435,9 +1462,11 @@ static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
         if (uv_rc != 0) goto uv_fail;
         uv_rc = uv_udp_bind(&s->udp, (struct sockaddr *)&addr, 0);
         if (uv_rc != 0) goto uv_fail;
+        uv_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
+        if (uv_rc != 0) goto uv_fail;
     }
-    uv_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
-    if (uv_rc != 0) goto uv_fail;
+    /* Client sockets start receiving in connect(): recv_start on an unbound
+     * handle binds AF_INET, which would break connecting to an IPv6 peer. */
 
     obj = JS_NewObjectClass(ctx, qc_sock_class_id);
     if (JS_IsException(obj)) goto fail;
@@ -1525,6 +1554,43 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
     if (resolve_rc != 0) {
         JS_ThrowInternalError(ctx, "resolve %s: %s", host, uv_strerror(resolve_rc));
         goto done;
+    }
+
+    /* Bind the wildcard of the peer's family and start receiving.  A socket
+     * already bound to the other family cannot reach this peer. */
+    struct sockaddr_storage local;
+    int local_len = (int)sizeof(local);
+    int bound_rc = uv_udp_getsockname(&s->udp, (struct sockaddr *)&local, &local_len);
+    if (bound_rc == 0) {
+        if (local.ss_family != remote.ss_family) {
+            JS_ThrowTypeError(ctx, "socket is already bound to a different address family than %s", host);
+            goto done;
+        }
+    } else if (bound_rc == UV_EBADF) {
+        struct sockaddr_storage wildcard;
+        unsigned int bind_flags = 0;
+        memset(&wildcard, 0, sizeof(wildcard));
+        if (remote.ss_family == AF_INET6) {
+            uv_ip6_addr("::", 0, (struct sockaddr_in6 *)&wildcard);
+            bind_flags = UV_UDP_IPV6ONLY;
+        } else {
+            uv_ip4_addr("0.0.0.0", 0, (struct sockaddr_in *)&wildcard);
+        }
+        bound_rc = uv_udp_bind(&s->udp, (struct sockaddr *)&wildcard, bind_flags);
+        if (bound_rc != 0) {
+            JS_ThrowInternalError(ctx, "bind: %s", uv_strerror(bound_rc));
+            goto done;
+        }
+    } else {
+        JS_ThrowInternalError(ctx, "getsockname: %s", uv_strerror(bound_rc));
+        goto done;
+    }
+    if (!uv_is_active((uv_handle_t *)&s->udp)) {
+        bound_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
+        if (bound_rc != 0) {
+            JS_ThrowInternalError(ctx, "recv_start: %s", uv_strerror(bound_rc));
+            goto done;
+        }
     }
 
     c = calloc(1, sizeof(*c));
