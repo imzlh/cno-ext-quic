@@ -42,6 +42,36 @@ static QuicConn *qsock_find_conn(QuicSock *s, quicly_conn_t *qc);
 static void qsock_close(JSRuntime *rt, QuicSock *s);
 static void qsock_try_free(QuicSock *s);
 
+static int qc_check_network(JSContext *ctx, TJSCapabilityMask operation,
+                            const char *api, const char *host) {
+    const TJSCapability capability = {
+        .abi_version = TJS_CAPABILITY_ABI_VERSION,
+        .struct_size = sizeof(capability),
+        .mask = TJS_CAP_NETWORK | operation,
+        .api = api,
+        .details.resource = host,
+    };
+    return JS_IsUninitialized(TJS_CheckCapability(ctx, &capability)) ? 0 : -1;
+}
+
+static JSValue qc_address(JSContext *ctx, const struct sockaddr *addr) {
+    if (!addr || (addr->sa_family != AF_INET && addr->sa_family != AF_INET6)) return JS_NULL;
+    char ip[INET6_ADDRSTRLEN];
+    int rc = uv_ip_name(addr, ip, sizeof(ip));
+    if (rc != 0) return JS_ThrowPlainError(ctx, "QUIC address: %s", uv_strerror(rc));
+    uint16_t port = addr->sa_family == AF_INET6
+        ? ((const struct sockaddr_in6 *)addr)->sin6_port
+        : ((const struct sockaddr_in *)addr)->sin_port;
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result)) return result;
+    if (JS_SetPropertyStr(ctx, result, "ip", JS_NewString(ctx, ip)) < 0 ||
+        JS_SetPropertyStr(ctx, result, "port", JS_NewInt32(ctx, ntohs(port))) < 0) {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
+    return result;
+}
+
 /* ── Time helper (ms since epoch, same domain as quicly) ─────── */
 static int64_t now_ms(void) {
     struct timeval tv;
@@ -233,8 +263,9 @@ static quicly_error_t qconn_flush(QuicConn *c) {
             return QUICLY_ERROR_FREE_CONNECTION;
         }
         if (rc == QUICLY_ERROR_FREE_CONNECTION) {
-            if (!c->connected_fired)
-                qconn_emit_error(c, "QUIC connection closed during handshake");
+            if (!c->close_notified)
+                qconn_emit_error(c, c->connected_fired
+                    ? "QUIC connection timed out" : "QUIC connection closed during handshake");
             if (s->closing) {
                 qsock_close(JS_GetRuntime(c->ctx), s);
                 return rc;
@@ -414,6 +445,7 @@ static void on_closed(quicly_closed_t *self, quicly_conn_t *qconn) {
     QuicSock *s = container_of(self, QuicSock, on_closed_cb);
     QuicConn *c = qsock_find_conn(s, qconn);
     if (!c) return;
+    c->close_notified = 1;
     double close_code = (QUICLY_ERROR_IS_QUIC(err))
         ? (double)QUICLY_ERROR_GET_ERROR_CODE(err)
         : (double)err;
@@ -496,6 +528,7 @@ static void on_udp_recv(uv_udp_t *h, ssize_t nread, const uv_buf_t *buf,
                 quicly_error_t rc = quicly_accept(&qconn, &s->qctx, NULL, &remote.sa,
                                                    &pkt, NULL, &s->next_cid, NULL, NULL);
                 if (rc != 0 || !qconn) continue;
+                ++s->next_cid.master_id;
 
                 c = calloc(1, sizeof(QuicConn));
                 if (!c || qsock_add_conn(s, c) != 0) {
@@ -544,8 +577,9 @@ static void on_udp_recv(uv_udp_t *h, ssize_t nread, const uv_buf_t *buf,
             }
             if (s->closing) goto cleanup;
             if (receive_rc == QUICLY_ERROR_FREE_CONNECTION) {
-                if (!c->connected_fired)
-                    qconn_emit_error(c, "QUIC connection closed during handshake");
+                if (!c->close_notified)
+                    qconn_emit_error(c, c->connected_fired
+                        ? "QUIC connection timed out" : "QUIC connection closed during handshake");
                 if (s->closing) goto cleanup;
                 qconn_dispose(JS_GetRuntime(s->ctx), c);
                 if (s->closing) goto cleanup;
@@ -609,6 +643,21 @@ static int load_private_key(QuicSock *s, const char *pem) {
     s->tls.sign_certificate = &s->sign_cert.super;
     return 0;
 }
+
+static int allow_untrusted_certificate(ptls_openssl_override_verify_certificate_t *self,
+                                        ptls_t *tls, int ret, int ossl_ret,
+                                        X509 *cert, STACK_OF(X509) *chain) {
+    (void)self;
+    (void)tls;
+    (void)chain;
+    /* Skip trust checks, but keep certificate parsing and handshake signatures. */
+    if (cert && ossl_ret != 0 && ossl_ret != X509_V_ERR_OUT_OF_MEM) return 0;
+    return ret;
+}
+
+static ptls_openssl_override_verify_certificate_t allow_untrusted_certificate_cb = {
+    .cb = allow_untrusted_certificate,
+};
 
 static int load_ca_certificates(JSContext *ctx, JSValue opts, X509_STORE *store) {
     JSValue roots = JS_GetPropertyStr(ctx, opts, "caCerts");
@@ -794,7 +843,7 @@ static JSValue js_conn_open_stream(JSContext *ctx, JSValue this_val,
     quicly_stream_t *stream;
     quicly_error_t rc = quicly_open_stream(qconn, &stream, !bidi);
     if (rc != 0) {
-        result = JS_ThrowInternalError(ctx, "open_stream: %" PRId64, rc);
+        result = JS_ThrowPlainError(ctx, "open_stream: %" PRId64, rc);
         goto done;
     }
     if (!stream->data) {
@@ -858,12 +907,12 @@ static JSValue js_conn_send_stream(JSContext *ctx, JSValue this_val,
     int rc = quicly_streambuf_egress_write(stream, ptr, len);
     JS_FreeValue(ctx, ab_ref);
     if (rc != 0) {
-        result = JS_ThrowInternalError(ctx, "sendStream: %d", rc);
+        result = JS_ThrowPlainError(ctx, "sendStream: %d", rc);
         goto done;
     }
 
     if (fin && (rc = quicly_streambuf_egress_shutdown(stream)) != 0)
-        result = JS_ThrowInternalError(ctx, "sendStream shutdown: %d", rc);
+        result = JS_ThrowPlainError(ctx, "sendStream shutdown: %d", rc);
 done:
     qconn_operation_leave(ctx, c, s, !JS_IsException(result));
     return result;
@@ -992,7 +1041,7 @@ static JSValue js_conn_close(JSContext *ctx, JSValue this_val,
         quicly_error_t rc = quicly_close(
             qconn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(code), reason);
         if (rc != 0) {
-            result = JS_ThrowInternalError(ctx, "close: %" PRId64, rc);
+            result = JS_ThrowPlainError(ctx, "close: %" PRId64, rc);
         } else if (reason_copy && !c->close_reason) {
             /* A repeated close() is ignored by quicly, which still points at
              * the first reason; never replace (and free) that one. */
@@ -1019,7 +1068,7 @@ static JSValue js_conn_get_stats(JSContext *ctx, JSValue this_val,
     quicly_error_t stats_rc = quicly_get_stats(qconn, &st);
     qconn_operation_leave(ctx, c, s, 0);
     if (stats_rc != 0)
-        return JS_ThrowInternalError(ctx, "getStats: %" PRId64, stats_rc);
+        return JS_ThrowPlainError(ctx, "getStats: %" PRId64, stats_rc);
     JSValue o = JS_NewObject(ctx);
     if (JS_IsException(o)) return o;
 #define SET(k, v) JS_SetPropertyStr(ctx, o, k, v)
@@ -1036,6 +1085,50 @@ static JSValue js_conn_get_stats(JSContext *ctx, JSValue this_val,
     if (!JS_HasException(ctx)) return o;
     JS_FreeValue(ctx, o);
     return JS_EXCEPTION;
+}
+
+static JSValue js_conn_peer_address(JSContext *ctx, JSValue this_val) {
+    if (JS_GetClassID(this_val) != qc_conn_class_id) {
+        (void)conn_get(ctx, this_val);
+        return JS_EXCEPTION;
+    }
+    if (!JS_GetOpaque(this_val, qc_conn_class_id)) return JS_NULL;
+    QuicConn *conn;
+    QuicSock *sock;
+    quicly_conn_t *qconn;
+    int entered = qconn_operation_enter(ctx, this_val, &conn, &sock, &qconn);
+    if (entered < 0) return JS_EXCEPTION;
+    if (entered == 0) return JS_NULL;
+    if (qc_check_network(ctx, TJS_CAP_IO_ACCESS, "quic.getpeername", NULL) < 0) {
+        qconn_operation_leave(ctx, conn, sock, 0);
+        return JS_EXCEPTION;
+    }
+    if (sock->closing) {
+        qconn_operation_leave(ctx, conn, sock, 0);
+        return JS_NULL;
+    }
+    JSValue address = qc_address(ctx, quicly_get_peername(qconn));
+    qconn_operation_leave(ctx, conn, sock, 0);
+    return address;
+}
+
+static JSValue js_conn_get_tls_name(JSContext *ctx, JSValue this_val, int server_name) {
+    if (JS_GetClassID(this_val) != qc_conn_class_id) {
+        (void)conn_get(ctx, this_val);
+        return JS_EXCEPTION;
+    }
+    if (!JS_GetOpaque(this_val, qc_conn_class_id)) return JS_UNDEFINED;
+    QuicConn *conn;
+    QuicSock *sock;
+    quicly_conn_t *qconn;
+    int entered = qconn_operation_enter(ctx, this_val, &conn, &sock, &qconn);
+    if (entered < 0) return JS_EXCEPTION;
+    if (entered == 0) return JS_UNDEFINED;
+    ptls_t *tls = quicly_get_tls(qconn);
+    const char *name = server_name ? ptls_get_server_name(tls) : ptls_get_negotiated_protocol(tls);
+    JSValue result = name ? JS_NewString(ctx, name) : JS_UNDEFINED;
+    qconn_operation_leave(ctx, conn, sock, 0);
+    return result;
 }
 
 /* Conn callback get/set (magic = QcConnCbIdx) */
@@ -1067,6 +1160,9 @@ static const JSCFunctionListEntry qc_conn_proto[] = {
     JS_CFUNC_DEF("sendDatagram", 1, js_conn_send_datagram),
     JS_CFUNC_DEF("close",        2, js_conn_close),
     JS_CFUNC_DEF("getStats",     0, js_conn_get_stats),
+    JS_CGETSET_DEF("peerAddress", js_conn_peer_address, NULL),
+    JS_CGETSET_MAGIC_DEF("protocol", js_conn_get_tls_name, NULL, 0),
+    JS_CGETSET_MAGIC_DEF("serverName", js_conn_get_tls_name, NULL, 1),
     JS_CGETSET_MAGIC_DEF("onstream",      js_conn_get_cb, js_conn_set_cb, QC_CB_STREAM),
     JS_CGETSET_MAGIC_DEF("ondata",        js_conn_get_cb, js_conn_set_cb, QC_CB_DATA),
     JS_CGETSET_MAGIC_DEF("onstreamreset", js_conn_get_cb, js_conn_set_cb, QC_CB_STREAM_RESET),
@@ -1153,7 +1249,10 @@ static void qsock_try_free(QuicSock *s) {
     for (size_t i = 0; i < s->ncerts; i++) OPENSSL_free(s->certs[i].base);
     if (s->sign_cert.key) ptls_openssl_dispose_sign_certificate(&s->sign_cert);
     if (s->verify_initialized) ptls_openssl_dispose_verify_certificate(&s->verify_cert);
-    free(s->alpn_storage);
+    if (s->qctx.cid_encryptor) quicly_free_default_cid_encryptor(s->qctx.cid_encryptor);
+    for (size_t index = 0; index < s->num_alpn_protocols; index++)
+        free(s->alpn_protocols[index].base);
+    free(s->alpn_protocols);
     tjs__free(s);
 }
 
@@ -1175,15 +1274,10 @@ static void qsock_close(JSRuntime *rt, QuicSock *s) {
     s->closing = 1;
     if (s->in_receive) return;
     s->close_finished = 1;
-    for (int i = 0; i < MAX_CONNS; i++) {
-        QuicConn *c = s->conns[i];
-        if (!c) continue;
-        qconn_dispose(rt, c);
-    }
-    for (int i = 0; i < QS_CB_COUNT; i++) {
-        JS_FreeValueRT(rt, s->callbacks[i]);
-        s->callbacks[i] = JS_NULL;
-    }
+    TJS_RemoveRuntimeCleanup(s->cleanup);
+    s->cleanup = NULL;
+    if (!JS_IsUndefined(s->self)) JS_SetOpaque(s->self, NULL);
+    s->self = JS_UNDEFINED;
     if (s->udp_initialized) {
         uv_udp_recv_stop(&s->udp);
         if (!uv_is_closing((uv_handle_t *)&s->udp))
@@ -1194,13 +1288,27 @@ static void qsock_close(JSRuntime *rt, QuicSock *s) {
         if (!uv_is_closing((uv_handle_t *)&s->timer))
             uv_close((uv_handle_t *)&s->timer, on_timer_closed);
     }
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (s->conns[i]) qconn_dispose(rt, s->conns[i]);
+    }
+    for (int i = 0; i < QS_CB_COUNT; i++) {
+        JS_FreeValueRT(rt, s->callbacks[i]);
+        s->callbacks[i] = JS_NULL;
+    }
     qsock_try_free(s);
+}
+
+static void qsock_runtime_cleanup(void *opaque) {
+    QuicSock *s = opaque;
+    s->cleanup = NULL;
+    qsock_close(s->rt, s);
 }
 
 static void qc_sock_finalizer(JSRuntime *rt, JSValue val) {
     QuicSock *s = JS_GetOpaque(val, qc_sock_class_id);
     if (!s) return;
     JS_SetOpaque(val, NULL);
+    s->self = JS_UNDEFINED;
     qsock_close(rt, s);
 }
 
@@ -1247,16 +1355,94 @@ static int qsock_operation_leave(JSContext *ctx, QuicSock *s) {
 static int on_client_hello(ptls_on_client_hello_t *self, ptls_t *tls,
                            ptls_on_client_hello_parameters_t *params) {
     QuicSock *s = container_of(self, QuicSock, on_client_hello_cb);
-    if (s->alpn.len == 0) return 0;
+    if (params->server_name.len != 0) {
+        int rc = ptls_set_server_name(tls, (const char *)params->server_name.base,
+                                      params->server_name.len);
+        if (rc != 0) return rc;
+    }
+    if (s->num_alpn_protocols == 0) return 0;
 
-    for (size_t i = 0; i < params->negotiated_protocols.count; i++) {
-        ptls_iovec_t offered = params->negotiated_protocols.list[i];
-        if (offered.len == s->alpn.len &&
-            memcmp(offered.base, s->alpn.base, s->alpn.len) == 0) {
-            return ptls_set_negotiated_protocol(tls, (const char *)s->alpn.base, s->alpn.len);
+    for (size_t candidate = 0; candidate < s->num_alpn_protocols; candidate++) {
+        ptls_iovec_t protocol = s->alpn_protocols[candidate];
+        for (size_t index = 0; index < params->negotiated_protocols.count; index++) {
+            ptls_iovec_t offered = params->negotiated_protocols.list[index];
+            if (offered.len == protocol.len &&
+                memcmp(offered.base, protocol.base, protocol.len) == 0) {
+                return ptls_set_negotiated_protocol(tls, (const char *)protocol.base, protocol.len);
+            }
         }
     }
     return PTLS_ALERT_NO_APPLICATION_PROTOCOL;
+}
+
+static int load_alpn_protocols(JSContext *ctx, JSValue opts, QuicSock *s) {
+    JSValue protocols = JS_GetPropertyStr(ctx, opts, "alpnProtocols");
+    if (JS_IsException(protocols)) return -1;
+    int is_list = !JS_IsUndefined(protocols);
+    uint32_t count = 1;
+    int result = -1;
+    if (is_list) {
+        int is_array = JS_IsArray(protocols);
+        if (is_array <= 0) {
+            if (is_array == 0)
+                JS_ThrowTypeError(ctx, "alpnProtocols must be an array of strings");
+            goto done;
+        }
+        JSValue length = JS_GetPropertyStr(ctx, protocols, "length");
+        int rc = JS_IsException(length) ? -1 : JS_ToUint32(ctx, &count, length);
+        JS_FreeValue(ctx, length);
+        if (rc < 0) goto done;
+    } else {
+        JS_FreeValue(ctx, protocols);
+        protocols = JS_GetPropertyStr(ctx, opts, "alpn");
+        if (JS_IsException(protocols)) goto done;
+        if (JS_IsUndefined(protocols) || JS_IsNull(protocols)) count = 0;
+    }
+    if (count > 32766) {
+        JS_ThrowRangeError(ctx, "ALPN protocol list is too long");
+        goto done;
+    }
+    if (count != 0) {
+        s->alpn_protocols = calloc(count, sizeof(*s->alpn_protocols));
+        if (!s->alpn_protocols) {
+            JS_ThrowOutOfMemory(ctx);
+            goto done;
+        }
+    }
+    size_t wire_length = 0;
+    for (uint32_t index = 0; index < count; index++) {
+        JSValue value = is_list ? JS_GetPropertyUint32(ctx, protocols, index)
+                               : JS_DupValue(ctx, protocols);
+        if (JS_IsException(value)) goto done;
+        if (!JS_IsString(value)) {
+            JS_FreeValue(ctx, value);
+            JS_ThrowTypeError(ctx, "ALPN protocols must be strings");
+            goto done;
+        }
+        size_t length;
+        const char *text = JS_ToCStringLen(ctx, &length, value);
+        JS_FreeValue(ctx, value);
+        if (!text) goto done;
+        if (length == 0 || length > 255 || wire_length + length + 1 > 65533) {
+            JS_FreeCString(ctx, text);
+            JS_ThrowRangeError(ctx, "ALPN protocols must contain 1 to 255 bytes and fit the TLS extension");
+            goto done;
+        }
+        void *owned = malloc(length);
+        if (!owned) {
+            JS_FreeCString(ctx, text);
+            JS_ThrowOutOfMemory(ctx);
+            goto done;
+        }
+        memcpy(owned, text, length);
+        JS_FreeCString(ctx, text);
+        s->alpn_protocols[s->num_alpn_protocols++] = ptls_iovec_init(owned, length);
+        wire_length += length + 1;
+    }
+    result = 0;
+done:
+    JS_FreeValue(ctx, protocols);
+    return result;
 }
 
 /* ── Transport params / CC helpers ────────────────────────────── */
@@ -1342,38 +1528,48 @@ fail:
 static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
                              int argc, JSValue *argv) {
     (void)new_target;
-    if (argc < 1)
-        return JS_ThrowTypeError(ctx, "Socket(opts) requires at least one argument");
-    if (!JS_IsObject(argv[0]))
+    int owns_opts = argc == 0 || JS_IsUndefined(argv[0]);
+    JSValue opts = owns_opts ? JS_NewObject(ctx) : argv[0];
+    if (JS_IsException(opts)) return opts;
+    if (!JS_IsObject(opts)) {
+        if (owns_opts) JS_FreeValue(ctx, opts);
         return JS_ThrowTypeError(ctx, "Socket options must be an object");
+    }
 
     uv_loop_t *loop = TJS_GetLoop(TJS_GetRuntime(ctx));
-    JSValue opts     = argv[0];
     JSValue obj      = JS_UNDEFINED;
-    const char *host = NULL, *cert = NULL, *key = NULL, *alpn_str = NULL;
+    const char *host = NULL, *cert = NULL, *key = NULL;
     uint32_t port = 4433;
     int verify_peer = 1;
     int uv_rc = 0;
 
     QuicSock *s = tjs__mallocz(sizeof(*s));
-    if (!s) return JS_ThrowOutOfMemory(ctx);
+    if (!s) {
+        if (owns_opts) JS_FreeValue(ctx, opts);
+        return JS_ThrowOutOfMemory(ctx);
+    }
     s->ctx  = ctx;
+    s->rt   = JS_GetRuntime(ctx);
     s->loop = loop;
+    s->self = JS_UNDEFINED;
     for (int i = 0; i < QS_CB_COUNT; i++) s->callbacks[i] = JS_NULL;
 
     /* Parse options */
     if (opt_str(ctx, opts, "host", &host) < 0 ||
         opt_str(ctx, opts, "cert", &cert) < 0 ||
         opt_str(ctx, opts, "key", &key) < 0 ||
-        opt_str(ctx, opts, "alpn", &alpn_str) < 0 ||
-        opt_u32(ctx, opts, "port", 4433, &port) < 0 ||
+        load_alpn_protocols(ctx, opts, s) < 0 ||
         opt_bool(ctx, opts, "isServer", 0, &s->is_server) < 0 ||
+        opt_u32(ctx, opts, "port", s->is_server ? 4433 : 0, &port) < 0 ||
         opt_bool(ctx, opts, "verifyPeer", verify_peer, &verify_peer) < 0)
         goto fail;
     if (port > 65535) {
         JS_ThrowRangeError(ctx, "port must be between 0 and 65535");
         goto fail;
     }
+    s->bind_port = port;
+    if ((s->is_server || host) &&
+        qc_check_network(ctx, TJS_CAP_IO_LISTEN, "quic.listen", host) < 0) goto fail;
 
     /* TLS setup */
     s->tls.random_bytes         = ptls_openssl_random_bytes;
@@ -1384,15 +1580,8 @@ static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
     s->tls.certificates.count   = 0;
 
     /* ALPN */
-    if (alpn_str) {
-        size_t len = strlen(alpn_str);
-        s->alpn_storage = malloc(len + 1);
-        if (!s->alpn_storage) goto oom;
-        memcpy(s->alpn_storage, alpn_str, len + 1);
-        s->alpn                    = ptls_iovec_init(s->alpn_storage, len);
-        s->on_client_hello_cb.cb   = on_client_hello;
-        s->tls.on_client_hello     = &s->on_client_hello_cb;
-    }
+    s->on_client_hello_cb.cb = on_client_hello;
+    s->tls.on_client_hello = &s->on_client_hello_cb;
 
     /* Cert / key (PEM strings) */
     if (cert) {
@@ -1410,17 +1599,19 @@ static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
         JS_ThrowTypeError(ctx, "server sockets require cert and key");
         goto fail;
     }
-    if (verify_peer && !s->is_server) {
+    if (!s->is_server) {
         if (ptls_openssl_init_verify_certificate(&s->verify_cert, NULL) != 0) {
-            JS_ThrowInternalError(ctx, "failed to initialize certificate verification");
+            JS_ThrowPlainError(ctx, "failed to initialize certificate verification");
             goto fail;
         }
         s->verify_initialized = 1;
-        if (load_ca_certificates(ctx, opts, s->verify_cert.cert_store) != 0) {
+        if (verify_peer && load_ca_certificates(ctx, opts, s->verify_cert.cert_store) != 0) {
             if (!JS_HasException(ctx))
                 JS_ThrowTypeError(ctx, "caCerts must contain valid PEM certificates");
             goto fail;
         }
+        if (!verify_peer)
+            s->verify_cert.override_callback = &allow_untrusted_certificate_cb;
         s->tls.verify_certificate = &s->verify_cert.super;
     }
 
@@ -1428,6 +1619,13 @@ static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
     s->qctx = quicly_spec_context;
     s->qctx.tls = &s->tls;
     quicly_amend_ptls_context(s->qctx.tls);
+    uint8_t cid_key[16];
+    s->tls.random_bytes(cid_key, sizeof(cid_key));
+    s->qctx.cid_encryptor = quicly_new_default_cid_encryptor(
+        &ptls_openssl_quiclb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+        ptls_iovec_init(cid_key, sizeof(cid_key)));
+    ptls_clear_memory(cid_key, sizeof(cid_key));
+    if (!s->qctx.cid_encryptor) goto oom;
     s->qctx.transport_params.max_streams_uni = 100;
     s->qctx.transport_params.max_datagram_frame_size =
         s->qctx.transport_params.max_udp_payload_size;
@@ -1451,33 +1649,34 @@ static JSValue js_sock_ctor(JSContext *ctx, JSValue new_target,
     s->timer_initialized = 1;
     s->handles_open++;
 
-    if (s->is_server) {
+    if (s->is_server || host) {
         struct sockaddr_storage addr;
         const char *bind_host = host ? host : "0.0.0.0";
-        if (strchr(bind_host, ':')) {
-            uv_rc = uv_ip6_addr(bind_host, (int)port, (struct sockaddr_in6 *)&addr);
-        } else {
-            uv_rc = uv_ip4_addr(bind_host, (int)port, (struct sockaddr_in *)&addr);
-        }
+        uv_rc = resolve_udp_addr(loop, bind_host, port, &addr);
         if (uv_rc != 0) goto uv_fail;
         uv_rc = uv_udp_bind(&s->udp, (struct sockaddr *)&addr, 0);
         if (uv_rc != 0) goto uv_fail;
-        uv_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
-        if (uv_rc != 0) goto uv_fail;
+        if (s->is_server) {
+            uv_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
+            if (uv_rc != 0) goto uv_fail;
+        }
     }
     /* Client sockets start receiving in connect(): recv_start on an unbound
      * handle binds AF_INET, which would break connecting to an IPv6 peer. */
 
+    s->cleanup = TJS_AddRuntimeCleanup(TJS_GetRuntime(ctx), qsock_runtime_cleanup, s);
+    if (!s->cleanup) goto oom;
     obj = JS_NewObjectClass(ctx, qc_sock_class_id);
     if (JS_IsException(obj)) goto fail;
     JS_SetOpaque(obj, s);
+    s->self = obj;
     goto done;
 
 oom:
     JS_ThrowOutOfMemory(ctx);
     goto fail;
 uv_fail:
-    JS_ThrowInternalError(ctx, "QUIC socket: %s", uv_strerror(uv_rc));
+    JS_ThrowPlainError(ctx, "QUIC socket: %s", uv_strerror(uv_rc));
 fail:
     qsock_close(JS_GetRuntime(ctx), s);
     obj = JS_EXCEPTION;
@@ -1485,7 +1684,7 @@ done:
     JS_FreeCString(ctx, host);
     JS_FreeCString(ctx, cert);
     JS_FreeCString(ctx, key);
-    JS_FreeCString(ctx, alpn_str);
+    if (owns_opts) JS_FreeValue(ctx, opts);
     return obj;
 }
 
@@ -1500,7 +1699,6 @@ static JSValue js_sock_close(JSContext *ctx, JSValue this_val,
     }
     QuicSock *s = JS_GetOpaque(this_val, qc_sock_class_id);
     if (!s) return JS_UNDEFINED;
-    JS_SetOpaque(this_val, NULL);
     qsock_close(JS_GetRuntime(ctx), s);
     return JS_UNDEFINED;
 }
@@ -1548,11 +1746,16 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
         JS_ThrowTypeError(ctx, "socket was closed while converting connect arguments");
         goto done;
     }
+    if (qc_check_network(ctx, TJS_CAP_IO_CONNECT, "quic.connect", host) < 0) goto done;
+    if (s->closing) {
+        JS_ThrowTypeError(ctx, "socket was closed while connecting");
+        goto done;
+    }
 
     struct sockaddr_storage remote;
     int resolve_rc = resolve_udp_addr(s->loop, host, port, &remote);
     if (resolve_rc != 0) {
-        JS_ThrowInternalError(ctx, "resolve %s: %s", host, uv_strerror(resolve_rc));
+        JS_ThrowPlainError(ctx, "resolve %s: %s", host, uv_strerror(resolve_rc));
         goto done;
     }
 
@@ -1571,24 +1774,24 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
         unsigned int bind_flags = 0;
         memset(&wildcard, 0, sizeof(wildcard));
         if (remote.ss_family == AF_INET6) {
-            uv_ip6_addr("::", 0, (struct sockaddr_in6 *)&wildcard);
+            uv_ip6_addr("::", s->bind_port, (struct sockaddr_in6 *)&wildcard);
             bind_flags = UV_UDP_IPV6ONLY;
         } else {
-            uv_ip4_addr("0.0.0.0", 0, (struct sockaddr_in *)&wildcard);
+            uv_ip4_addr("0.0.0.0", s->bind_port, (struct sockaddr_in *)&wildcard);
         }
         bound_rc = uv_udp_bind(&s->udp, (struct sockaddr *)&wildcard, bind_flags);
         if (bound_rc != 0) {
-            JS_ThrowInternalError(ctx, "bind: %s", uv_strerror(bound_rc));
+            JS_ThrowPlainError(ctx, "bind: %s", uv_strerror(bound_rc));
             goto done;
         }
     } else {
-        JS_ThrowInternalError(ctx, "getsockname: %s", uv_strerror(bound_rc));
+        JS_ThrowPlainError(ctx, "getsockname: %s", uv_strerror(bound_rc));
         goto done;
     }
     if (!uv_is_active((uv_handle_t *)&s->udp)) {
         bound_rc = uv_udp_recv_start(&s->udp, on_udp_alloc, on_udp_recv);
         if (bound_rc != 0) {
-            JS_ThrowInternalError(ctx, "recv_start: %s", uv_strerror(bound_rc));
+            JS_ThrowPlainError(ctx, "recv_start: %s", uv_strerror(bound_rc));
             goto done;
         }
     }
@@ -1601,7 +1804,7 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
     if (qsock_add_conn(s, c) != 0) {
         free(c);
         c = NULL;
-        JS_ThrowInternalError(ctx, "too many connections");
+        JS_ThrowPlainError(ctx, "too many connections");
         goto done;
     }
     c->sock = s;
@@ -1610,10 +1813,8 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
     for (int i = 0; i < QC_CB_COUNT; i++) c->callbacks[i] = JS_NULL;
 
     ptls_handshake_properties_t hs_properties = { 0 };
-    if (s->alpn.len != 0) {
-        hs_properties.client.negotiated_protocols.list = &s->alpn;
-        hs_properties.client.negotiated_protocols.count = 1;
-    }
+    hs_properties.client.negotiated_protocols.list = s->alpn_protocols;
+    hs_properties.client.negotiated_protocols.count = s->num_alpn_protocols;
 
     quicly_error_t rc = quicly_connect(
         &c->qconn, &s->qctx, server_name, (struct sockaddr *)&remote, NULL,
@@ -1622,9 +1823,10 @@ static JSValue js_sock_connect(JSContext *ctx, JSValue this_val,
         qsock_remove_conn(s, c);
         free(c);
         c = NULL;
-        JS_ThrowInternalError(ctx, "quicly_connect: %" PRId64, rc);
+        JS_ThrowPlainError(ctx, "quicly_connect: %" PRId64, rc);
         goto done;
     }
+    ++s->next_cid.master_id;
 
     c->self = JS_NewObjectClass(ctx, qc_conn_class_id);
     if (JS_IsException(c->self)) {
@@ -1651,7 +1853,36 @@ done:
     quicly_error_t flush_rc = qconn_flush(c);
     if (flush_rc == 0) return result;
     JS_FreeValue(ctx, result);
-    return JS_ThrowInternalError(ctx, "initial QUIC send failed: %" PRId64, flush_rc);
+    return JS_ThrowPlainError(ctx, "initial QUIC send failed: %" PRId64, flush_rc);
+}
+
+static JSValue js_sock_local_address(JSContext *ctx, JSValue this_val) {
+    if (JS_GetClassID(this_val) != qc_sock_class_id) {
+        (void)sock_get(ctx, this_val);
+        return JS_EXCEPTION;
+    }
+    if (!JS_GetOpaque(this_val, qc_sock_class_id)) return JS_NULL;
+    QuicSock *s;
+    int entered = qsock_operation_enter(ctx, this_val, &s);
+    if (entered < 0) return JS_EXCEPTION;
+    if (entered == 0) return JS_NULL;
+    if (qc_check_network(ctx, TJS_CAP_IO_ACCESS, "quic.getsockname", NULL) < 0) {
+        qsock_operation_leave(ctx, s);
+        return JS_EXCEPTION;
+    }
+    if (s->closing) {
+        qsock_operation_leave(ctx, s);
+        return JS_NULL;
+    }
+    struct sockaddr_storage storage;
+    int len = sizeof(storage);
+    struct sockaddr *address = (struct sockaddr *)&storage;
+    int rc = uv_udp_getsockname(&s->udp, address, &len);
+    JSValue result = rc == UV_EBADF ? JS_NULL
+        : rc != 0 ? JS_ThrowPlainError(ctx, "QUIC localAddress: %s", uv_strerror(rc))
+                  : qc_address(ctx, address);
+    qsock_operation_leave(ctx, s);
+    return result;
 }
 
 /* Sock callback get/set */
@@ -1673,8 +1904,9 @@ static JSValue js_sock_set_cb(JSContext *ctx, JSValue this_val,
 }
 
 static const JSCFunctionListEntry qc_sock_proto[] = {
-    JS_CFUNC_DEF        ("connect",   2, js_sock_connect),
+    JS_CFUNC_DEF        ("connect",   3, js_sock_connect),
     JS_CFUNC_DEF        ("close",     0, js_sock_close),
+    JS_CGETSET_DEF      ("localAddress", js_sock_local_address, NULL),
     JS_CGETSET_MAGIC_DEF("onconnection", js_sock_get_cb, js_sock_set_cb, QS_CB_CONNECTION),
     JS_CGETSET_MAGIC_DEF("onerror",      js_sock_get_cb, js_sock_set_cb, QS_CB_ERROR),
 };
@@ -1714,6 +1946,7 @@ void qc_ns_init(JSContext *ctx, JSValue ns) {
     JS_NewClassID(rt, &qc_conn_class_id);
     JS_NewClass(rt, qc_conn_class_id, &qc_conn_class);
     JSValue conn_proto = JS_NewObject(ctx);
+    if (JS_IsException(conn_proto)) return;
     JS_SetPropertyFunctionList(ctx, conn_proto, qc_conn_proto, countof(qc_conn_proto));
     JS_SetClassProto(ctx, qc_conn_class_id, conn_proto);
 
@@ -1721,10 +1954,15 @@ void qc_ns_init(JSContext *ctx, JSValue ns) {
     JS_NewClassID(rt, &qc_sock_class_id);
     JS_NewClass(rt, qc_sock_class_id, &qc_sock_class);
     JSValue sock_proto = JS_NewObject(ctx);
+    if (JS_IsException(sock_proto)) return;
     JS_SetPropertyFunctionList(ctx, sock_proto, qc_sock_proto, countof(qc_sock_proto));
 
     JSValue sock_ctor = JS_NewCFunction2(ctx, js_sock_ctor,
                                           "Socket", 1, JS_CFUNC_constructor, 0);
+    if (JS_IsException(sock_ctor)) {
+        JS_FreeValue(ctx, sock_proto);
+        return;
+    }
     JS_SetConstructor(ctx, sock_ctor, sock_proto);
     JS_SetClassProto(ctx, qc_sock_class_id, sock_proto);
 
@@ -1733,5 +1971,5 @@ void qc_ns_init(JSContext *ctx, JSValue ns) {
 }
 
 #ifndef CJS_STATIC_LINK
-DEF_MODULE("ext:quic", qc_ns_init, false)
+DEF_MODULE("ext:quic", qc_ns_init, true)
 #endif

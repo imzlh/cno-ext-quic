@@ -99,6 +99,7 @@ struct QuicConn {
     JSValue        self;
     JSValue        callbacks[QC_CB_COUNT];
     int            connected_fired; /* onconnected once */
+    int            close_notified;
     char          *close_reason;    /* quicly keeps this pointer for CONNECTION_CLOSE */
 };
 
@@ -112,6 +113,9 @@ struct QuicSock {
     uv_timer_t                      timer;
     uv_loop_t                      *loop;
     JSContext                      *ctx;
+    JSRuntime                      *rt;
+    JSValue                         self;
+    TJSRuntimeCleanup              *cleanup;
     quicly_context_t                qctx;
     ptls_context_t                  tls;
     ptls_on_client_hello_t          on_client_hello_cb;
@@ -119,13 +123,14 @@ struct QuicSock {
     ptls_openssl_verify_certificate_t verify_cert;
     ptls_iovec_t                    certs[8];
     size_t                          ncerts;
-    char                           *alpn_storage;
-    ptls_iovec_t                    alpn;
+    ptls_iovec_t                   *alpn_protocols;
+    size_t                         num_alpn_protocols;
     quicly_stream_open_t            on_stream_open_cb;
     quicly_closed_t                 on_closed_cb;
     quicly_receive_datagram_frame_t on_datagram_cb;
     QuicConn                       *conns[MAX_CONNS];
     int                             is_server;
+    uint32_t                        bind_port;
     int                             in_receive;
     int                             pending_flush;
     int                             closing;      /* close() / finalizer started */

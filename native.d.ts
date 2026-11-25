@@ -29,9 +29,9 @@ declare namespace CModuleExternalQuic {
 
     /* ── QuicSocket options ──────────────────────────────────────── */
     interface SocketOptions {
-        /** Server bind host. Default "0.0.0.0". */
+        /** Local bind host. Servers default to "0.0.0.0"; clients use the peer's address family. */
         host?: string;
-        /** Server bind port. Default 4433. */
+        /** Local bind port. Defaults to 4433 for servers, 0 for clients. */
         port?: number;
         /** PEM certificate chain string. */
         cert?: string;
@@ -39,13 +39,16 @@ declare namespace CModuleExternalQuic {
         key?: string;
         /** Whether to act as server (bind + accept). Default false. */
         isServer?: boolean;
-        /** ALPN protocol string. */
+        /** ALPN protocols in preference order. Takes precedence over alpn. */
+        alpnProtocols?: string[];
+        /** Single ALPN protocol, used when alpnProtocols is omitted. */
         alpn?: string;
         /** QUIC transport parameters. */
         transport?: TransportParams;
         /**
          * Verify the peer's certificate chain and hostname. Default **true**
          * (clients only; server sockets never verify — no client-cert support).
+         * Handshake signatures are still checked when false.
          *
          * The store comes from OpenSSL's compile-time default paths, which are
          * **empty on Windows**, so callers must supply `caCerts` there or every
@@ -71,10 +74,19 @@ declare namespace CModuleExternalQuic {
         cwnd: number; /* bytes */
     }
 
+    interface Address {
+        ip: string;
+        port: number;
+    }
+
     /* ── QuicConnection ──────────────────────────────────────────── */
     class Connection {
         /** Not directly constructable — obtained from QuicSocket */
         private constructor();
+
+        readonly peerAddress: Address | null;
+        readonly protocol: string | undefined;
+        readonly serverName: string | undefined;
 
         /**
          * Open a new stream.
@@ -135,7 +147,7 @@ declare namespace CModuleExternalQuic {
     class Socket {
         /**
          * Create a QUIC endpoint.
-         * Binds the UDP socket immediately if isServer is true.
+         * Binds the UDP socket immediately in server mode or when host is set.
          * The libuv loop is obtained automatically from the runtime.
          *
          * @example
@@ -152,7 +164,9 @@ declare namespace CModuleExternalQuic {
          * const conn = sock.connect("example.com", 4433);
          * conn.onconnected = () => { const id = conn.openStream(); ... };
          */
-        constructor(opts: SocketOptions);
+        constructor(opts?: SocketOptions);
+
+        readonly localAddress: Address | null;
 
         /**
          * Initiate a client connection to a remote host.
