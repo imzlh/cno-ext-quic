@@ -15,7 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
-#include <threads.h>
 
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
@@ -85,9 +84,6 @@ static inline void qc_call_cb(JSContext *ctx, JSValue cb,
 #define DGRAM_BATCH         16
 #define MAX_PKT_SIZE        1452  /* typical QUIC MTU */
 
-extern thread_local JSClassID qc_conn_class_id;
-extern thread_local JSClassID qc_sock_class_id;
-
 /* ── Structs (exposed for H3 and other extension layers) ─────── */
 typedef struct QuicSock QuicSock;
 typedef struct QuicConn QuicConn;
@@ -147,16 +143,10 @@ struct QuicSock {
 /* Get raw quicly_conn_t from a JS QuicConnection object.
  * Returns NULL if val is not a valid QuicConnection.
  * H3 layer uses this to hook into the QUIC connection. */
-static inline quicly_conn_t *qc_get_native(JSContext *ctx, JSValue val) {
-    QuicConn *c = JS_GetOpaque(val, qc_conn_class_id);
-    return c ? c->qconn : NULL;
-}
+quicly_conn_t *qc_get_native(JSContext *ctx, JSValue val);
 
 /* Get QuicConn from a JS QuicConnection object. */
-static inline QuicConn *qc_conn_from_js(JSContext *ctx, JSValue val) {
-    (void)ctx;
-    return JS_GetOpaque(val, qc_conn_class_id);
-}
+QuicConn *qc_conn_from_js(JSContext *ctx, JSValue val);
 
 void qc_ns_init(JSContext *ctx, JSValue ns);
 

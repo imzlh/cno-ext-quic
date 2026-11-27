@@ -32,10 +32,39 @@
 #if defined(_MSC_VER)
 #include <openssl/applink.c>
 #endif
-#include <threads.h>
 
-thread_local JSClassID qc_conn_class_id;
-thread_local JSClassID qc_sock_class_id;
+static JSClassID qc_conn_class_id;
+static JSClassID qc_sock_class_id;
+static uv_once_t qc_class_ids_mutex_once = UV_ONCE_INIT;
+static uv_mutex_t qc_class_ids_mutex;
+static int qc_class_ids_mutex_status;
+
+static void qc_class_ids_mutex_init(void) {
+    qc_class_ids_mutex_status = uv_mutex_init(&qc_class_ids_mutex);
+}
+
+static int qc_class_ids_init(JSRuntime *rt) {
+    uv_once(&qc_class_ids_mutex_once, qc_class_ids_mutex_init);
+    if (qc_class_ids_mutex_status < 0) return 0;
+    uv_mutex_lock(&qc_class_ids_mutex);
+    if (qc_conn_class_id == JS_INVALID_CLASS_ID)
+        JS_NewClassID(rt, &qc_conn_class_id);
+    if (qc_sock_class_id == JS_INVALID_CLASS_ID)
+        JS_NewClassID(rt, &qc_sock_class_id);
+    uv_mutex_unlock(&qc_class_ids_mutex);
+    return qc_conn_class_id != JS_INVALID_CLASS_ID && qc_sock_class_id != JS_INVALID_CLASS_ID;
+}
+
+quicly_conn_t *qc_get_native(JSContext *ctx, JSValue val) {
+    QuicConn *c = qc_conn_from_js(ctx, val);
+    return c ? c->qconn : NULL;
+}
+
+QuicConn *qc_conn_from_js(JSContext *ctx, JSValue val) {
+    (void)ctx;
+    return JS_GetOpaque(val, qc_conn_class_id);
+}
+
 static quicly_error_t qconn_flush(QuicConn *c);
 static void qsock_update_timer(QuicSock *s);
 static QuicConn *qsock_find_conn(QuicSock *s, quicly_conn_t *qc);
@@ -1942,17 +1971,24 @@ static JSValue make_constants(JSContext *ctx) {
 
 void qc_ns_init(JSContext *ctx, JSValue ns) {
     JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!qc_class_ids_init(rt)) {
+        JS_ThrowInternalError(ctx, "QUIC class ID space exhausted");
+        return;
+    }
+    if ((!JS_IsRegisteredClass(rt, qc_conn_class_id) &&
+         JS_NewClass(rt, qc_conn_class_id, &qc_conn_class) < 0) ||
+        (!JS_IsRegisteredClass(rt, qc_sock_class_id) &&
+         JS_NewClass(rt, qc_sock_class_id, &qc_sock_class) < 0)) {
+        if (!JS_HasException(ctx)) JS_ThrowOutOfMemory(ctx);
+        return;
+    }
     /* QuicConnection class */
-    JS_NewClassID(rt, &qc_conn_class_id);
-    JS_NewClass(rt, qc_conn_class_id, &qc_conn_class);
     JSValue conn_proto = JS_NewObject(ctx);
     if (JS_IsException(conn_proto)) return;
     JS_SetPropertyFunctionList(ctx, conn_proto, qc_conn_proto, countof(qc_conn_proto));
     JS_SetClassProto(ctx, qc_conn_class_id, conn_proto);
 
     /* QuicSocket class */
-    JS_NewClassID(rt, &qc_sock_class_id);
-    JS_NewClass(rt, qc_sock_class_id, &qc_sock_class);
     JSValue sock_proto = JS_NewObject(ctx);
     if (JS_IsException(sock_proto)) return;
     JS_SetPropertyFunctionList(ctx, sock_proto, qc_sock_proto, countof(qc_sock_proto));
